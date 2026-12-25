@@ -24,6 +24,13 @@
   button:hover { background: #99530f; }
   #result { margin-top: 1rem; padding: .75rem; border-radius: 6px; background: #eef6ee; border: 1px solid #b7d6b7; }
   #result[hidden] { display: none; }
+  button:disabled { opacity: .6; cursor: default; }
+  #result.failed { background: #fdeeee; border-color: #e3b4b4; }
+  #result p { margin: 0 0 .5rem; }
+  #result p:last-child { margin-bottom: 0; }
+  td.qty, th.qty { text-align: right; }
+  .questions { margin-top: .75rem; padding: .75rem; border-radius: 6px; background: #fff3c4; border: 2px solid #e0a800; }
+  .questions ul { margin: .25rem 0 0; padding-left: 1.25rem; }
   .error { color: #a00; }
   ul.samples { list-style: none; padding: 0; margin: 0; }
   ul.samples li { border: 1px solid var(--line); border-radius: 6px; padding: .6rem .8rem; margin-bottom: .6rem; cursor: pointer; }
@@ -53,7 +60,7 @@
       <textarea id="message" required placeholder="Paste the customer's message here…"></textarea>
       <button type="submit">Submit</button>
     </form>
-    <div id="result" hidden></div>
+    <div id="result" aria-live="polite" hidden></div>
   </section>
 
   <section>
@@ -64,6 +71,8 @@
 
 </main>
 <script>
+  const WEBHOOK_URL = "https://taligo.app.n8n.cloud/webhook/order";
+
   async function loadJson(path) {
     const res = await fetch(path);
     if (!res.ok) throw new Error(path + ": HTTP " + res.status);
@@ -77,10 +86,12 @@
     return td;
   }
 
+  const catalog = loadJson("catalog.json");
+
   async function showCatalog() {
     const body = document.getElementById("catalog-body");
     try {
-      const items = await loadJson("catalog.json");
+      const items = await catalog;
       body.replaceChildren();
       for (const p of items) {
         const tr = document.createElement("tr");
@@ -119,11 +130,106 @@
     }
   }
 
-  document.getElementById("order-form").addEventListener("submit", e => {
+  function el(tag, text, cls) {
+    const node = document.createElement(tag);
+    if (text !== undefined) node.textContent = text;
+    if (cls) node.className = cls;
+    return node;
+  }
+
+  function localTimestamp() {
+    const d = new Date();
+    const pad = n => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  const form = document.getElementById("order-form");
+  const submitButton = form.querySelector("button[type=submit]");
+  const result = document.getElementById("result");
+
+  function showResult(failed, ...nodes) {
+    result.classList.toggle("failed", failed);
+    result.replaceChildren(...nodes);
+    result.hidden = false;
+  }
+
+  async function showOrder(order) {
+    // If the catalog cannot be loaded, the table falls back to SKUs.
+    const products = await catalog.catch(() => []);
+    const nodes = [];
+
+    const date = el("p");
+    date.append(el("strong", "Delivery date: "), order.delivery_date || "Not set");
+    nodes.push(date);
+
+    if (order.items.length) {
+      const table = el("table");
+      const head = table.createTHead().insertRow();
+      head.append(el("th", "Product"), el("th", "Bag size"), el("th", "Quantity", "qty"));
+      const body = table.createTBody();
+      for (const item of order.items) {
+        const p = products.find(x => x.sku === item.sku);
+        body.insertRow().append(cell(p ? p.name : item.sku), cell(p ? p.bag : "–"), cell(item.quantity, "qty"));
+      }
+      nodes.push(table);
+    } else {
+      nodes.push(el("p", "No items."));
+    }
+
+    if (order.questions && order.questions.length) {
+      const box = el("div", undefined, "questions");
+      const list = el("ul");
+      list.append(...order.questions.map(q => el("li", q)));
+      box.append(el("strong", "Questions"), list);
+      nodes.push(box);
+    }
+
+    showResult(false, ...nodes);
+  }
+
+  function showFailure(reason, payload) {
+    const retry = el("button", "Try again");
+    retry.type = "button";
+    retry.addEventListener("click", () => sendOrder(payload));
+    showResult(true, el("p", reason, "error"), retry);
+  }
+
+  async function sendOrder(payload) {
+    submitButton.disabled = true;
+    showResult(false, el("p", "Processing order..."));
+    let res;
+    try {
+      res = await fetch(WEBHOOK_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      if (!res.ok) {
+        showFailure(`Request failed with status code ${res.status}.`, payload);
+        return;
+      }
+      let order = await res.json();
+      // n8n may wrap the order in an array or in an "output" field.
+      if (Array.isArray(order)) order = order[0];
+      if (order && order.output) order = order.output;
+      if (!order || !Array.isArray(order.items)) throw new Error("no order in response");
+      await showOrder(order);
+    } catch (e) {
+      showFailure(res
+        ? `The server answered with status code ${res.status}, but the response was not a valid order.`
+        : "Request failed: no status code (the server could not be reached or blocked the request).", payload);
+    } finally {
+      submitButton.disabled = false;
+    }
+  }
+
+  form.addEventListener("submit", e => {
     e.preventDefault();
-    const r = document.getElementById("result");
-    r.textContent = "Order processing is connected in Session 2.";
-    r.hidden = false;
+    sendOrder({
+      customer: document.getElementById("customer").value.trim(),
+      message: document.getElementById("message").value.trim(),
+      received_at: localTimestamp()
+    });
   });
 
   showCatalog();
